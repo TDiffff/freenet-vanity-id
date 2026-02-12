@@ -4,7 +4,11 @@ Generate vanity Freenet contract IDs by grinding a nonce appended to contract pa
 
 A Freenet contract ID is `base58(BLAKE3(BLAKE3(wasm_code) || parameters || nonce))`. This tool finds a nonce such that the resulting ID starts with a desired prefix.
 
-## Usage
+## Tools
+
+### freenet-vanity-id
+
+Search for a nonce that produces a contract ID with the desired prefix.
 
 ```
 freenet-vanity-id \
@@ -12,10 +16,9 @@ freenet-vanity-id \
   -p <parameters.bin> \
   -x <prefix> \
   [-t <threads>] \
+  [--continue] \
   [-o <output.vanity>]
 ```
-
-**Arguments:**
 
 | Flag | Description |
 |------|-------------|
@@ -23,6 +26,7 @@ freenet-vanity-id \
 | `-p, --params` | Path to the parameters file (e.g. 32-byte Ed25519 pubkey) |
 | `-x, --prefix` | Desired base58 prefix (case-sensitive) |
 | `-t, --threads` | Number of threads (default: all cores) |
+| `--continue` | Keep searching after a match (print all matches, Ctrl+C to stop) |
 | `-o, --output` | Output path for nonce-extended parameters (default: `<params>.vanity`) |
 
 **Example:**
@@ -31,10 +35,56 @@ freenet-vanity-id \
 freenet-vanity-id \
   -c target/wasm32-unknown-unknown/release/web_container_contract.wasm \
   -p target/deploy/webapp-params.bin \
-  -x Search
+  -x Finder --continue
 ```
 
-The output `.vanity` file contains the original parameters with the 8-byte nonce appended. Use this file as the contract parameters when deploying — the contract must accept parameters longer than the original (ignoring trailing bytes).
+```
+Found!
+  Contract ID: Finder5Z1LDMRfzs3GKBWiD2XkzBNpBgEsb3obefbHAW
+  Nonce:       2305843016209829291 (0x20000001a1008dab)
+  Nonce bytes: [171, 141, 0, 161, 1, 0, 0, 32]
+  Wrote "target/deploy/webapp-params.vanity"
+```
+
+With `--continue`, matches are printed as they're found and the `.vanity` file is overwritten with each new result. Ctrl+C when you see one you like.
+
+### freenet-apply-nonce
+
+Apply a nonce from a previous search to produce the `.vanity` parameters file.
+
+```
+freenet-apply-nonce \
+  -c <contract.wasm> \
+  -p <parameters.bin> \
+  -n <nonce> \
+  [-o <output.vanity>]
+```
+
+| Flag | Description |
+|------|-------------|
+| `-c, --code` | Path to the contract WASM file |
+| `-p, --params` | Path to the original parameters file (without nonce) |
+| `-n, --nonce` | Nonce value — decimal, `0x` hex, or `[byte,array]` |
+| `-o, --output` | Output path (default: `<params>.vanity`) |
+
+The nonce accepts any format from the finder output:
+
+```
+freenet-apply-nonce -c contract.wasm -p params.bin -n 2305843016209829291
+freenet-apply-nonce -c contract.wasm -p params.bin -n 0x20000001a1008dab
+freenet-apply-nonce -c contract.wasm -p params.bin -n '[171, 141, 0, 161, 1, 0, 0, 32]'
+```
+
+Or pipe the finder output directly (omit `-n`):
+
+```
+freenet-vanity-id -c contract.wasm -p params.bin -x Finder \
+  | freenet-apply-nonce -c contract.wasm -p params.bin
+```
+
+### Deploying
+
+The output `.vanity` file contains the original parameters with the 8-byte nonce appended. Use it as the contract parameters when deploying — the contract must accept parameters longer than the original (ignoring trailing bytes). The `web_container_contract` already supports this.
 
 ## Building
 

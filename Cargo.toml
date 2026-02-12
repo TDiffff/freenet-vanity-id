@@ -10,6 +10,14 @@ bs58 = "0.5"
 clap = { version = "4", features = ["derive"] }
 num_cpus = "1"
 
+[[bin]]
+name = "freenet-vanity-id"
+path = "src/main.rs"
+
+[[bin]]
+name = "freenet-apply-nonce"
+path = "src/apply_nonce.rs"
+
 [profile.release]
 opt-level = 3
 lto = true
