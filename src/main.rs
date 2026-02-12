@@ -1,7 +1,10 @@
 use std::{
     fs,
-    path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex,
+    },
     time::Instant,
 };
 
@@ -35,6 +38,10 @@ struct Args {
     /// Write the nonce-extended parameters to this file on success
     #[arg(short = 'o', long)]
     output: Option<PathBuf>,
+
+    /// Keep searching after finding a match (print all matches, Ctrl+C to stop)
+    #[arg(long = "continue")]
+    keep_searching: bool,
 }
 
 /// Minimal BLAKE3 compression for midstate caching.
@@ -254,7 +261,7 @@ mod b3 {
 fn compute_byte_range(prefix: &str) -> ([u8; 32], [u8; 32]) {
     // A 32-byte BLAKE3 hash encodes to 43 or 44 base58 characters.
     // Try both lengths — typically only one produces a valid ≤32-byte range.
-    for total_len in [43usize, 44] {
+    for total_len in [44usize, 43] {
         if prefix.len() > total_len {
             continue;
         }
@@ -302,6 +309,50 @@ fn format_eta(remaining_secs: f64) -> String {
     }
 }
 
+/// Report a match: print details, write output file, optionally signal threads to stop.
+fn report_match(
+    id_str: &str,
+    nonce: u64,
+    start: &Instant,
+    total_attempts: u64,
+    continue_search: bool,
+    found: &AtomicBool,
+    winner: &AtomicU64,
+    print_lock: &Mutex<()>,
+    output_path: &Path,
+    params_bytes: &[u8],
+) {
+    let _lock = print_lock.lock().unwrap();
+    let elapsed = start.elapsed();
+    let rate = total_attempts as f64 / elapsed.as_secs_f64();
+
+    // Clear progress line
+    eprint!("\r{:80}\r", "");
+
+    println!("Found!");
+    println!("  Contract ID: {}", id_str);
+    println!("  Nonce:       {} (0x{:016x})", nonce, nonce);
+    println!("  Nonce bytes: {:?}", nonce.to_le_bytes());
+    println!("  Time:        {:.2?}", elapsed);
+    println!("  Attempts:    {}", total_attempts);
+    println!("  Rate:        {:.1}M hashes/sec", rate / 1_000_000.0);
+
+    // Write the output file (overwrite on each match in continue mode)
+    let mut out_params = params_bytes.to_vec();
+    out_params.extend_from_slice(&nonce.to_le_bytes());
+    if let Err(e) = fs::write(output_path, &out_params) {
+        eprintln!("  Error writing {:?}: {}", output_path, e);
+    } else {
+        println!("  Wrote {:?}", output_path);
+    }
+    println!();
+
+    winner.store(nonce, Ordering::Relaxed);
+    if !continue_search {
+        found.store(true, Ordering::Relaxed);
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn search_avx2_midstate(
@@ -318,6 +369,10 @@ unsafe fn search_avx2_midstate(
     start: &Instant,
     thread_id: usize,
     expected_attempts: f64,
+    continue_search: bool,
+    print_lock: &Mutex<()>,
+    output_path: &Path,
+    params_bytes: &[u8],
 ) {
     use std::arch::x86_64::*;
     unsafe {
@@ -351,19 +406,11 @@ unsafe fn search_avx2_midstate(
                         .into_string();
                     if id_str.starts_with(prefix) {
                         let n = nonce + i;
-                        winner.store(n, Ordering::Relaxed);
-                        found.store(true, Ordering::Relaxed);
-                        let elapsed = start.elapsed();
                         let total = counter.load(Ordering::Relaxed) + (n - nonce_start);
-                        let rate = total as f64 / elapsed.as_secs_f64();
-                        println!("Found!");
-                        println!("  Contract ID: {}", id_str);
-                        println!("  Nonce:       {} (0x{:016x})", n, n);
-                        println!("  Nonce bytes: {:?}", n.to_le_bytes());
-                        println!("  Time:        {:.2?}", elapsed);
-                        println!("  Attempts:    {}", total);
-                        println!("  Rate:        {:.1}M hashes/sec", rate / 1_000_000.0);
-                        return;
+                        report_match(&id_str, n, start, total, continue_search, found, winner, print_lock, output_path, params_bytes);
+                        if !continue_search {
+                            return;
+                        }
                     }
                 }
             }
@@ -405,6 +452,10 @@ unsafe fn search_ssse3_midstate(
     start: &Instant,
     thread_id: usize,
     expected_attempts: f64,
+    continue_search: bool,
+    print_lock: &Mutex<()>,
+    output_path: &Path,
+    params_bytes: &[u8],
 ) {
     use std::arch::x86_64::*;
     unsafe {
@@ -434,19 +485,11 @@ unsafe fn search_ssse3_midstate(
                         .into_string();
                     if id_str.starts_with(prefix) {
                         let n = nonce + i;
-                        winner.store(n, Ordering::Relaxed);
-                        found.store(true, Ordering::Relaxed);
-                        let elapsed = start.elapsed();
                         let total = counter.load(Ordering::Relaxed) + (n - nonce_start);
-                        let rate = total as f64 / elapsed.as_secs_f64();
-                        println!("Found!");
-                        println!("  Contract ID: {}", id_str);
-                        println!("  Nonce:       {} (0x{:016x})", n, n);
-                        println!("  Nonce bytes: {:?}", n.to_le_bytes());
-                        println!("  Time:        {:.2?}", elapsed);
-                        println!("  Attempts:    {}", total);
-                        println!("  Rate:        {:.1}M hashes/sec", rate / 1_000_000.0);
-                        return;
+                        report_match(&id_str, n, start, total, continue_search, found, winner, print_lock, output_path, params_bytes);
+                        if !continue_search {
+                            return;
+                        }
                     }
                 }
             }
@@ -506,6 +549,7 @@ fn main() {
 
     let threads = args.threads.unwrap_or_else(num_cpus::get);
     let prefix = args.prefix.clone();
+    let continue_search = args.keep_searching;
 
     // Precompute the target byte range
     let (low, high) = compute_byte_range(&prefix);
@@ -601,6 +645,9 @@ fn main() {
             naive_space.log2()
         );
     }
+    if continue_search {
+        println!("Mode:       --continue (printing all matches, Ctrl+C to stop)");
+    }
     println!("Searching...");
     println!();
 
@@ -684,8 +731,16 @@ fn main() {
     let found = AtomicBool::new(false);
     let counter = AtomicU64::new(0);
     let start = Instant::now();
-    // Store the winning nonce
     let winner = AtomicU64::new(0);
+    let print_lock = Mutex::new(());
+
+    // Compute output path before thread scope so threads can write it
+    let output_path = args.output.unwrap_or_else(|| {
+        let mut p = args.params.clone();
+        let stem = p.file_stem().unwrap().to_string_lossy().to_string();
+        p.set_file_name(format!("{}.vanity", stem));
+        p
+    });
 
     // Each thread searches a disjoint nonce range
     let chunk_size = u64::MAX / threads as u64;
@@ -701,6 +756,8 @@ fn main() {
             let winner = &winner;
             let low = &low;
             let high = &high;
+            let print_lock = &print_lock;
+            let output_path = output_path.as_path();
 
             s.spawn(move || {
                 if use_midstate {
@@ -718,13 +775,13 @@ fn main() {
                     {
                         if std::arch::is_x86_feature_detected!("avx2") {
                             unsafe {
-                                search_avx2_midstate(&cv0, nonce_start, low, high, low_u64, high_u64, prefix, found, counter, winner, &start, thread_id, expected_attempts);
+                                search_avx2_midstate(&cv0, nonce_start, low, high, low_u64, high_u64, prefix, found, counter, winner, &start, thread_id, expected_attempts, continue_search, print_lock, output_path, params_bytes);
                             }
                             return;
                         }
                         if std::arch::is_x86_feature_detected!("ssse3") {
                             unsafe {
-                                search_ssse3_midstate(&cv0, nonce_start, low, high, low_u64, high_u64, prefix, found, counter, winner, &start, thread_id, expected_attempts);
+                                search_ssse3_midstate(&cv0, nonce_start, low, high, low_u64, high_u64, prefix, found, counter, winner, &start, thread_id, expected_attempts, continue_search, print_lock, output_path, params_bytes);
                             }
                             return;
                         }
@@ -755,24 +812,12 @@ fn main() {
                                     .into_string();
 
                                 if id_str.starts_with(prefix.as_str()) {
-                                    winner.store(nonce, Ordering::Relaxed);
-                                    found.store(true, Ordering::Relaxed);
-                                    let elapsed = start.elapsed();
                                     let total =
                                         counter.load(Ordering::Relaxed) + (nonce - nonce_start);
-                                    let rate = total as f64 / elapsed.as_secs_f64();
-
-                                    println!("Found!");
-                                    println!("  Contract ID: {}", id_str);
-                                    println!("  Nonce:       {} (0x{:016x})", nonce, nonce);
-                                    println!("  Nonce bytes: {:?}", nonce.to_le_bytes());
-                                    println!("  Time:        {:.2?}", elapsed);
-                                    println!("  Attempts:    {}", total);
-                                    println!(
-                                        "  Rate:        {:.1}M hashes/sec",
-                                        rate / 1_000_000.0
-                                    );
-                                    return;
+                                    report_match(&id_str, nonce, &start, total, continue_search, found, winner, print_lock, output_path, params_bytes);
+                                    if !continue_search {
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -824,24 +869,12 @@ fn main() {
                                     .into_string();
 
                                 if id_str.starts_with(prefix.as_str()) {
-                                    winner.store(nonce, Ordering::Relaxed);
-                                    found.store(true, Ordering::Relaxed);
-                                    let elapsed = start.elapsed();
                                     let total =
                                         counter.load(Ordering::Relaxed) + (nonce - nonce_start);
-                                    let rate = total as f64 / elapsed.as_secs_f64();
-
-                                    println!("Found!");
-                                    println!("  Contract ID: {}", id_str);
-                                    println!("  Nonce:       {} (0x{:016x})", nonce, nonce);
-                                    println!("  Nonce bytes: {:?}", nonce.to_le_bytes());
-                                    println!("  Time:        {:.2?}", elapsed);
-                                    println!("  Attempts:    {}", total);
-                                    println!(
-                                        "  Rate:        {:.1}M hashes/sec",
-                                        rate / 1_000_000.0
-                                    );
-                                    return;
+                                    report_match(&id_str, nonce, &start, total, continue_search, found, winner, print_lock, output_path, params_bytes);
+                                    if !continue_search {
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -871,30 +904,8 @@ fn main() {
         }
     });
 
-    if !found.load(Ordering::Relaxed) {
+    if !found.load(Ordering::Relaxed) && !continue_search {
         eprintln!("Exhausted search space without finding a match");
         std::process::exit(1);
     }
-
-    // Write output parameters file if requested
-    let nonce = winner.load(Ordering::Relaxed);
-    let output_path = args.output.unwrap_or_else(|| {
-        let mut p = args.params.clone();
-        let stem = p.file_stem().unwrap().to_string_lossy().to_string();
-        p.set_file_name(format!("{}.vanity", stem));
-        p
-    });
-
-    let mut out_params = params_bytes.clone();
-    out_params.extend_from_slice(&nonce.to_le_bytes());
-    fs::write(&output_path, &out_params).unwrap_or_else(|e| {
-        eprintln!("Error writing output file {:?}: {}", output_path, e);
-        std::process::exit(1);
-    });
-    println!();
-    println!(
-        "Wrote {}-byte parameters to {:?}",
-        out_params.len(),
-        output_path
-    );
 }
