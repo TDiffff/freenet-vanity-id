@@ -290,6 +290,18 @@ fn compute_byte_range(prefix: &str) -> ([u8; 32], [u8; 32]) {
     std::process::exit(1);
 }
 
+fn format_eta(remaining_secs: f64) -> String {
+    if remaining_secs < 60.0 {
+        format!("{:.0}s", remaining_secs)
+    } else if remaining_secs < 3600.0 {
+        format!("{:.1}m", remaining_secs / 60.0)
+    } else if remaining_secs < 86400.0 {
+        format!("{:.1}h", remaining_secs / 3600.0)
+    } else {
+        format!("{:.1}d", remaining_secs / 86400.0)
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn search_avx2_midstate(
@@ -305,6 +317,7 @@ unsafe fn search_avx2_midstate(
     winner: &AtomicU64,
     start: &Instant,
     thread_id: usize,
+    expected_attempts: f64,
 ) {
     use std::arch::x86_64::*;
     unsafe {
@@ -364,9 +377,11 @@ unsafe fn search_avx2_midstate(
                 let total = counter.load(Ordering::Relaxed);
                 if total > 0 {
                     let elapsed = start.elapsed().as_secs_f64();
-                    let rate = total as f64 / elapsed / 1_000_000.0;
-                    eprint!("\r  {:.0}M attempts, {:.1}M/sec, {:.1}s elapsed    ",
-                        total as f64 / 1_000_000.0, rate, elapsed);
+                    let rate = total as f64 / elapsed;
+                    let remaining = (expected_attempts - total as f64) / rate;
+                    let eta = if remaining > 0.0 { format_eta(remaining) } else { "soon".into() };
+                    eprint!("\r  {:.0}M attempts, {:.1}M/sec, {:.1}s elapsed, ETA ~{}    ",
+                        total as f64 / 1_000_000.0, rate / 1_000_000.0, elapsed, eta);
                 }
             }
         }
@@ -389,6 +404,7 @@ unsafe fn search_ssse3_midstate(
     winner: &AtomicU64,
     start: &Instant,
     thread_id: usize,
+    expected_attempts: f64,
 ) {
     use std::arch::x86_64::*;
     unsafe {
@@ -444,9 +460,11 @@ unsafe fn search_ssse3_midstate(
                 let total = counter.load(Ordering::Relaxed);
                 if total > 0 {
                     let elapsed = start.elapsed().as_secs_f64();
-                    let rate = total as f64 / elapsed / 1_000_000.0;
-                    eprint!("\r  {:.0}M attempts, {:.1}M/sec, {:.1}s elapsed    ",
-                        total as f64 / 1_000_000.0, rate, elapsed);
+                    let rate = total as f64 / elapsed;
+                    let remaining = (expected_attempts - total as f64) / rate;
+                    let eta = if remaining > 0.0 { format_eta(remaining) } else { "soon".into() };
+                    eprint!("\r  {:.0}M attempts, {:.1}M/sec, {:.1}s elapsed, ETA ~{}    ",
+                        total as f64 / 1_000_000.0, rate / 1_000_000.0, elapsed, eta);
                 }
             }
         }
@@ -543,14 +561,46 @@ fn main() {
     }
     println!();
 
-    // Estimate work
-    let search_space: f64 = 58_f64.powi(prefix.len() as i32);
-    println!(
-        "Expected attempts: ~{:.0} (58^{} = ~2^{:.1})",
-        search_space,
-        prefix.len(),
-        search_space.log2()
-    );
+    // Estimate work from actual byte range width (accounts for 43 vs 44-char encoding)
+    let range_width = {
+        // Compute (high - low) as big-endian 256-bit, return as f64
+        let mut borrow = 0i16;
+        let mut width = [0u8; 32];
+        for i in (0..32).rev() {
+            let diff = high[i] as i16 - low[i] as i16 - borrow;
+            if diff < 0 {
+                width[i] = (diff + 256) as u8;
+                borrow = 1;
+            } else {
+                width[i] = diff as u8;
+                borrow = 0;
+            }
+        }
+        // Convert to f64: find leading byte, then accumulate
+        let mut val = 0.0f64;
+        for &b in &width {
+            val = val * 256.0 + b as f64;
+        }
+        val
+    };
+    let two_256: f64 = 2.0f64.powi(256);
+    let expected_attempts = two_256 / range_width;
+    let naive_space: f64 = 58_f64.powi(prefix.len() as i32);
+    if expected_attempts > naive_space * 1.5 {
+        // 43-char encoding — show the correction factor
+        let factor = expected_attempts / naive_space;
+        println!(
+            "Expected attempts: ~{:.1e} (~{:.0}x harder than 58^{} due to 43-char base58 encoding)",
+            expected_attempts, factor, prefix.len(),
+        );
+    } else {
+        println!(
+            "Expected attempts: ~{:.0} (58^{} = ~2^{:.1})",
+            naive_space,
+            prefix.len(),
+            naive_space.log2()
+        );
+    }
     println!("Searching...");
     println!();
 
@@ -668,13 +718,13 @@ fn main() {
                     {
                         if std::arch::is_x86_feature_detected!("avx2") {
                             unsafe {
-                                search_avx2_midstate(&cv0, nonce_start, low, high, low_u64, high_u64, prefix, found, counter, winner, &start, thread_id);
+                                search_avx2_midstate(&cv0, nonce_start, low, high, low_u64, high_u64, prefix, found, counter, winner, &start, thread_id, expected_attempts);
                             }
                             return;
                         }
                         if std::arch::is_x86_feature_detected!("ssse3") {
                             unsafe {
-                                search_ssse3_midstate(&cv0, nonce_start, low, high, low_u64, high_u64, prefix, found, counter, winner, &start, thread_id);
+                                search_ssse3_midstate(&cv0, nonce_start, low, high, low_u64, high_u64, prefix, found, counter, winner, &start, thread_id, expected_attempts);
                             }
                             return;
                         }
@@ -733,12 +783,15 @@ fn main() {
                                 let total = counter.load(Ordering::Relaxed);
                                 if total > 0 {
                                     let elapsed = start.elapsed().as_secs_f64();
-                                    let rate = total as f64 / elapsed / 1_000_000.0;
+                                    let rate = total as f64 / elapsed;
+                                    let remaining = (expected_attempts - total as f64) / rate;
+                                    let eta = if remaining > 0.0 { format_eta(remaining) } else { "soon".into() };
                                     eprint!(
-                                        "\r  {:.0}M attempts, {:.1}M/sec, {:.1}s elapsed    ",
+                                        "\r  {:.0}M attempts, {:.1}M/sec, {:.1}s elapsed, ETA ~{}    ",
                                         total as f64 / 1_000_000.0,
-                                        rate,
+                                        rate / 1_000_000.0,
                                         elapsed,
+                                        eta,
                                     );
                                 }
                             }
@@ -799,12 +852,15 @@ fn main() {
                                 let total = counter.load(Ordering::Relaxed);
                                 if total > 0 {
                                     let elapsed = start.elapsed().as_secs_f64();
-                                    let rate = total as f64 / elapsed / 1_000_000.0;
+                                    let rate = total as f64 / elapsed;
+                                    let remaining = (expected_attempts - total as f64) / rate;
+                                    let eta = if remaining > 0.0 { format_eta(remaining) } else { "soon".into() };
                                     eprint!(
-                                        "\r  {:.0}M attempts, {:.1}M/sec, {:.1}s elapsed    ",
+                                        "\r  {:.0}M attempts, {:.1}M/sec, {:.1}s elapsed, ETA ~{}    ",
                                         total as f64 / 1_000_000.0,
-                                        rate,
+                                        rate / 1_000_000.0,
                                         elapsed,
+                                        eta,
                                     );
                                 }
                             }
