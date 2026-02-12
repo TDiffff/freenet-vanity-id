@@ -1,0 +1,16 @@
+[package]
+name = "freenet-vanity-id"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+blake3 = "1"
+bs58 = "0.5"
+clap = { version = "4", features = ["derive"] }
+num_cpus = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
