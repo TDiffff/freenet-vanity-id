@@ -46,24 +46,37 @@ The `target-cpu=native` flag is important — it enables compile-time SIMD detec
 
 ## Expected search times
 
-Search time depends on prefix length. Each base58 character multiplies the search space by 58. Times below are estimates at ~146M hashes/sec (8-thread i7-8550U with AVX2). Scale linearly with hash rate.
+Search time depends on prefix length and the first character of the prefix. Times below are estimates at ~146M hashes/sec (8-thread i7-8550U with AVX2). Scale linearly with hash rate.
 
-```
-┌────────┬──────────────────┬─────────────────┬──────────────────┐
-│ Prefix │ Search space     │ Bits            │ Expected time    │
-├────────┼──────────────────┼─────────────────┼──────────────────┤
-│ 1 char │ 58               │ ~5.9            │ instant          │
-│ 2 char │ 3,364            │ ~11.7           │ instant          │
-│ 3 char │ 195,112          │ ~17.6           │ instant          │
-│ 4 char │ 11.3M            │ ~23.4           │ < 1 second       │
-│ 5 char │ 656M             │ ~29.3           │ ~4 seconds       │
-│ 6 char │ 38.1B            │ ~35.1           │ ~4 minutes       │
-│ 7 char │ 2.2T             │ ~41.0           │ ~4 hours         │
-│ 8 char │ 128T             │ ~46.9           │ ~10 days         │
-└────────┴──────────────────┴─────────────────┴──────────────────┘
-```
+**Prefixes starting with `1`-`H`** (44-char base58 encoding, ~94% of hashes):
 
-These are average times — actual results follow a geometric distribution, so you might get lucky (or not). A 6-character prefix is the practical sweet spot for a single machine.
+| Prefix | Search space | Bits | Expected time |
+|--------|-------------|------|---------------|
+| 1 char | 58 | ~5.9 | instant |
+| 2 char | 3,364 | ~11.7 | instant |
+| 3 char | 195,112 | ~17.6 | instant |
+| 4 char | 11.3M | ~23.4 | < 1 second |
+| 5 char | 656M | ~29.3 | ~4 seconds |
+| 6 char | 38.1B | ~35.1 | ~4 minutes |
+| 7 char | 2.2T | ~41.0 | ~4 hours |
+| 8 char | 128T | ~46.9 | ~10 days |
+
+**Prefixes starting with `J`-`z`** (43-char base58 encoding, ~5.8% of hashes):
+
+| Prefix | Search space | Bits | Expected time |
+|--------|-------------|------|---------------|
+| 1 char | ~1,000 | ~10.0 | instant |
+| 2 char | ~58,000 | ~15.8 | instant |
+| 3 char | ~3.4M | ~21.7 | instant |
+| 4 char | ~195M | ~27.5 | ~1 second |
+| 5 char | ~11.3B | ~33.4 | ~1 minute |
+| 6 char | ~656B | ~39.3 | ~1.2 hours |
+| 7 char | ~38T | ~45.1 | ~3 days |
+| 8 char | ~2.2P | ~51.0 | ~174 days |
+
+The difference: a 32-byte hash encodes to either 43 or 44 base58 characters. Characters `J`-`z` (values 17-57) can only appear as the first character of a 43-char encoding, which covers only ~5.8% of the hash space. This makes those prefixes **~17x harder** than the naive `58^n` estimate.
+
+These are average times — actual results follow a geometric distribution. A 6-character prefix starting with `1`-`H` is the practical sweet spot for a single machine. For `J`-`z` prefixes, 5 characters is more realistic.
 
 ## How it works
 
