@@ -82,9 +82,119 @@ freenet-vanity-id -c contract.wasm -p params.bin -x Finder \
   | freenet-apply-nonce -c contract.wasm -p params.bin
 ```
 
-### Deploying
+### Deploying a webapp with a vanity contract ID
 
-The output `.vanity` file contains the original parameters with the 8-byte nonce appended. Use it as the contract parameters when deploying — the contract must accept parameters longer than the original (ignoring trailing bytes). The `web_container_contract` already supports this.
+The output `.vanity` file contains the original parameters with the 8-byte nonce appended. The contract must accept parameters longer than the original (ignoring trailing bytes). The `web_container_contract` already supports this.
+
+#### Step-by-step workflow
+
+**1. Extract your webapp's verifying key (parameters)**
+
+The webapp's contract parameters are the 32-byte Ed25519 verifying key derived from your signing keys. If you already have a `webapp.parameters` file, use it directly. Otherwise, generate one:
+
+```bash
+web-container-tool sign \
+  --input dummy.tar.xz \
+  --output /dev/null \
+  --parameters webapp.parameters \
+  --key-file webapp-keys.toml \
+  --version 1
+```
+
+This writes the 32-byte verifying key to `webapp.parameters`.
+
+**2. Grind for a vanity nonce**
+
+```bash
+freenet-vanity-id \
+  -c web_container_contract.wasm \
+  -p webapp.parameters \
+  -x YourPrefix --continue
+```
+
+Use `--continue` to see multiple matches and pick the best-looking one. Ctrl+C when satisfied. The `.vanity` file is overwritten with each match.
+
+**3. Save the nonce separately**
+
+The nonce is the last 8 bytes of the `.vanity` file. Extract it for use in deploy scripts:
+
+```bash
+tail -c 8 webapp.parameters.vanity > webapp-vanity-nonce.bin
+```
+
+This separation matters because `web-container-tool sign` regenerates `webapp.parameters` to exactly 32 bytes on every invocation, overwriting any appended nonce. Your deploy scripts must append the nonce **after** each sign step.
+
+**4. Integrate into your deploy script**
+
+The critical ordering in your build/deploy pipeline:
+
+```bash
+# 1. Sign the webapp (writes 32-byte params)
+web-container-tool sign \
+  --input webapp.tar.xz \
+  --output webapp.metadata \
+  --parameters webapp.parameters \
+  --key-file webapp-keys.toml \
+  --version "$version"
+
+# 2. Append the vanity nonce (32 → 40 bytes)
+cat webapp-vanity-nonce.bin >> webapp.parameters
+
+# 3. Compute the contract ID from the nonce-extended params
+CONTRACT_ID=$(fdev get-contract-id \
+  --code web_container_contract.wasm \
+  --parameters webapp.parameters)
+
+# 4. Build UI with the correct base_path (if applicable)
+# ... use $CONTRACT_ID in your asset paths ...
+
+# 5. Publish with the 40-byte parameters
+fdev network publish \
+  --code web_container_contract.wasm \
+  --parameters webapp.parameters \
+  contract \
+  --webapp-archive webapp.tar.xz \
+  --webapp-metadata webapp.metadata
+```
+
+#### Common pitfalls
+
+- **Sign overwrites the nonce.** `web-container-tool sign --parameters` always writes exactly 32 bytes. You must append the nonce after every sign call, not just once.
+- **Don't double-append.** If `webapp.parameters` is already 40 bytes from a previous run, appending again produces 48 bytes and a wrong contract ID. Always sign first (resets to 32 bytes), then append.
+- **Keep the nonce file safe.** If you lose `webapp-vanity-nonce.bin`, you lose the vanity ID. Store it alongside your signing keys.
+- **Changing the contract ID invalidates the old one.** If you previously deployed without a vanity nonce, the old contract (with the 32-byte params) is a different contract entirely. You can publish a redirect page to the old contract using the same signing keys — see below.
+
+#### Redirecting the old contract
+
+If you had a live contract before adding the vanity nonce, publish a redirect to avoid broken links:
+
+```bash
+# Create a redirect page
+mkdir -p /tmp/redirect && cat > /tmp/redirect/index.html << EOF
+<!DOCTYPE html>
+<html>
+<head><meta http-equiv="refresh" content="0;url=/v1/contract/web/$NEW_CONTRACT_ID/"></head>
+<body><p>Moved. <a href="/v1/contract/web/$NEW_CONTRACT_ID/">Click here</a>.</p></body>
+</html>
+EOF
+(cd /tmp/redirect && tar -cJf /tmp/redirect.tar.xz *)
+
+# Sign with the OLD parameters (32 bytes, no nonce)
+web-container-tool sign \
+  --input /tmp/redirect.tar.xz \
+  --output /tmp/redirect.metadata \
+  --parameters old-params.bin \
+  --key-file webapp-keys.toml \
+  --version "$version"
+
+# Publish — updates the old contract's state
+fdev network publish \
+  --code web_container_contract.wasm \
+  --parameters old-params.bin \
+  contract \
+  --webapp-archive /tmp/redirect.tar.xz \
+  --webapp-metadata /tmp/redirect.metadata
+```
 
 ## Building
 
