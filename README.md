@@ -42,11 +42,11 @@ The output `.vanity` file contains the original parameters with the 8-byte nonce
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
-The `target-cpu=native` flag is important — it enables compile-time SIMD detection, which the SSSE3 compression path relies on for full performance.
+The `target-cpu=native` flag is important — it enables compile-time SIMD detection for AVX2/SSSE3 N-way parallel compression.
 
 ## Expected search times
 
-Search time depends on prefix length. Each base58 character multiplies the search space by 58. Times below are estimates at 35M hashes/sec (8-thread i7-8550U). Scale linearly with hash rate.
+Search time depends on prefix length. Each base58 character multiplies the search space by 58. Times below are estimates at ~146M hashes/sec (8-thread i7-8550U with AVX2). Scale linearly with hash rate.
 
 ```
 ┌────────┬──────────────────┬─────────────────┬──────────────────┐
@@ -54,12 +54,12 @@ Search time depends on prefix length. Each base58 character multiplies the searc
 ├────────┼──────────────────┼─────────────────┼──────────────────┤
 │ 1 char │ 58               │ ~5.9            │ instant          │
 │ 2 char │ 3,364            │ ~11.7           │ instant          │
-│ 3 char │ 195,112          │ ~17.6           │ < 1 second       │
+│ 3 char │ 195,112          │ ~17.6           │ instant          │
 │ 4 char │ 11.3M            │ ~23.4           │ < 1 second       │
-│ 5 char │ 656M             │ ~29.3           │ ~19 seconds      │
-│ 6 char │ 38.1B            │ ~35.1           │ ~18 minutes      │
-│ 7 char │ 2.2T             │ ~41.0           │ ~17 hours        │
-│ 8 char │ 128T             │ ~46.9           │ ~42 days         │
+│ 5 char │ 656M             │ ~29.3           │ ~4 seconds       │
+│ 6 char │ 38.1B            │ ~35.1           │ ~4 minutes       │
+│ 7 char │ 2.2T             │ ~41.0           │ ~4 hours         │
+│ 8 char │ 128T             │ ~46.9           │ ~10 days         │
 └────────┴──────────────────┴─────────────────┴──────────────────┘
 ```
 
@@ -71,19 +71,27 @@ The tool computes `BLAKE3(BLAKE3(wasm) || params || nonce)` for sequential nonce
 
 ### Optimizations
 
-**1. SSSE3 midstate-cached compression**
+**1. N-way parallel BLAKE3 compression (AVX2 / SSSE3)**
 
-The 72-byte hash input (32-byte code hash + 32-byte params + 8-byte nonce) spans two BLAKE3 64-byte blocks. Block 0 (code_hash || params) is constant across all trials. The tool implements a raw BLAKE3 compression function using SSSE3 intrinsics (`_mm_shuffle_epi8`, `_mm_add_epi32`, etc.) and caches the chaining value from block 0. Each trial only computes block 1 (the nonce) — one compression call instead of two.
+The hot loop processes 8 nonces simultaneously (AVX2) or 4 (SSSE3) using a transposed state layout where each SIMD lane holds one word from a different hash. This is the same technique used by BLAKE3's reference `hash4`/`hash8` implementations.
 
-This avoids the `blake3` crate's `Hasher` struct entirely, which is 1920 bytes and dominates per-hash cost for small inputs when allocated on the stack each call.
+Additionally, block 1 has only 2 non-zero message words out of 16 (the 8-byte nonce). The other 14 are zero. The sparse message optimization skips these zero-word additions — saving ~14 of 16 adds per round across 7 rounds.
 
-**2. u64 range pre-check**
+Runtime dispatch selects AVX2 8-way → SSSE3 4-way → scalar 1-way based on CPU features.
+
+**2. Midstate caching**
+
+The 72-byte hash input (32-byte code hash + 32-byte params + 8-byte nonce) spans two BLAKE3 64-byte blocks. Block 0 (code_hash || params) is constant across all trials. The tool caches the chaining value from block 0 and recomputes only block 1 (the nonce) per trial — one compression instead of two.
+
+This avoids the `blake3` crate's `Hasher` struct entirely, which is 1920 bytes and dominates per-hash cost for small inputs.
+
+**3. u64 range pre-check**
 
 Instead of base58-encoding every hash (expensive), the tool precomputes a `[u8; 32]` byte range that corresponds to the desired prefix. The first 8 bytes of the hash are compared as a single `u64` — one comparison instead of a 32-byte lexicographic compare. Only candidates passing this fast check proceed to full base58 verification.
 
-**3. Parallel nonce search**
+**4. Parallel nonce search**
 
-Threads search disjoint nonce ranges with minimal synchronization. A shared `AtomicBool` is checked every 1024 iterations (amortized cost ~0) to signal early termination when any thread finds a match.
+Threads search disjoint nonce ranges with minimal synchronization. A shared `AtomicBool` is checked every ~8K iterations (amortized cost ~0) to signal early termination when any thread finds a match.
 
 ## Base58 alphabet
 

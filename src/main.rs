@@ -7,6 +7,8 @@ use std::{
 
 use clap::Parser;
 
+mod nway;
+
 /// Generate vanity Freenet contract IDs by grinding a nonce appended to contract parameters.
 ///
 /// The contract ID is: base58(BLAKE3(BLAKE3(wasm_code) || parameters || nonce_bytes))
@@ -288,6 +290,170 @@ fn compute_byte_range(prefix: &str) -> ([u8; 32], [u8; 32]) {
     std::process::exit(1);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn search_avx2_midstate(
+    cv0: &[u32; 8],
+    nonce_start: u64,
+    low: &[u8; 32],
+    high: &[u8; 32],
+    low_u64: u64,
+    high_u64: u64,
+    prefix: &str,
+    found: &AtomicBool,
+    counter: &AtomicU64,
+    winner: &AtomicU64,
+    start: &Instant,
+    thread_id: usize,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+    let mut nonce = nonce_start;
+    loop {
+        if (nonce - nonce_start) & 0x1FF8 == 0 && found.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let m0 = _mm256_setr_epi32(
+            nonce as u32 as i32,
+            (nonce + 1) as u32 as i32,
+            (nonce + 2) as u32 as i32,
+            (nonce + 3) as u32 as i32,
+            (nonce + 4) as u32 as i32,
+            (nonce + 5) as u32 as i32,
+            (nonce + 6) as u32 as i32,
+            (nonce + 7) as u32 as i32,
+        );
+        let m1 = _mm256_set1_epi32((nonce >> 32) as u32 as i32);
+
+        let cv = nway::compress8_avx2(cv0, m0, m1, 8, b3::CHUNK_END | b3::ROOT);
+        let u64s = nway::extract_u64s_8(&cv);
+
+        for i in 0..8u64 {
+            if u64s[i as usize] >= low_u64 && u64s[i as usize] <= high_u64 {
+                let hash_bytes = nway::extract_hash_8(&cv, i as usize);
+                if hash_bytes >= *low && hash_bytes <= *high {
+                    let id_str = bs58::encode(&hash_bytes)
+                        .with_alphabet(bs58::Alphabet::BITCOIN)
+                        .into_string();
+                    if id_str.starts_with(prefix) {
+                        let n = nonce + i;
+                        winner.store(n, Ordering::Relaxed);
+                        found.store(true, Ordering::Relaxed);
+                        let elapsed = start.elapsed();
+                        let total = counter.load(Ordering::Relaxed) + (n - nonce_start);
+                        let rate = total as f64 / elapsed.as_secs_f64();
+                        println!("Found!");
+                        println!("  Contract ID: {}", id_str);
+                        println!("  Nonce:       {} (0x{:016x})", n, n);
+                        println!("  Nonce bytes: {:?}", n.to_le_bytes());
+                        println!("  Time:        {:.2?}", elapsed);
+                        println!("  Attempts:    {}", total);
+                        println!("  Rate:        {:.1}M hashes/sec", rate / 1_000_000.0);
+                        return;
+                    }
+                }
+            }
+        }
+
+        nonce += 8;
+
+        if (nonce - nonce_start) & 0xFF_FFF8 == 0 {
+            counter.fetch_add(0x100_0000, Ordering::Relaxed);
+            if thread_id == 0 {
+                let total = counter.load(Ordering::Relaxed);
+                if total > 0 {
+                    let elapsed = start.elapsed().as_secs_f64();
+                    let rate = total as f64 / elapsed / 1_000_000.0;
+                    eprint!("\r  {:.0}M attempts, {:.1}M/sec, {:.1}s elapsed    ",
+                        total as f64 / 1_000_000.0, rate, elapsed);
+                }
+            }
+        }
+    }
+    } // unsafe
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn search_ssse3_midstate(
+    cv0: &[u32; 8],
+    nonce_start: u64,
+    low: &[u8; 32],
+    high: &[u8; 32],
+    low_u64: u64,
+    high_u64: u64,
+    prefix: &str,
+    found: &AtomicBool,
+    counter: &AtomicU64,
+    winner: &AtomicU64,
+    start: &Instant,
+    thread_id: usize,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+    let mut nonce = nonce_start;
+    loop {
+        if (nonce - nonce_start) & 0xFFC == 0 && found.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let m0 = _mm_setr_epi32(
+            nonce as u32 as i32,
+            (nonce + 1) as u32 as i32,
+            (nonce + 2) as u32 as i32,
+            (nonce + 3) as u32 as i32,
+        );
+        let m1 = _mm_set1_epi32((nonce >> 32) as u32 as i32);
+
+        let cv = nway::compress4_ssse3(cv0, m0, m1, 8, b3::CHUNK_END | b3::ROOT);
+        let u64s = nway::extract_u64s_4(&cv);
+
+        for i in 0..4u64 {
+            if u64s[i as usize] >= low_u64 && u64s[i as usize] <= high_u64 {
+                let hash_bytes = nway::extract_hash_4(&cv, i as usize);
+                if hash_bytes >= *low && hash_bytes <= *high {
+                    let id_str = bs58::encode(&hash_bytes)
+                        .with_alphabet(bs58::Alphabet::BITCOIN)
+                        .into_string();
+                    if id_str.starts_with(prefix) {
+                        let n = nonce + i;
+                        winner.store(n, Ordering::Relaxed);
+                        found.store(true, Ordering::Relaxed);
+                        let elapsed = start.elapsed();
+                        let total = counter.load(Ordering::Relaxed) + (n - nonce_start);
+                        let rate = total as f64 / elapsed.as_secs_f64();
+                        println!("Found!");
+                        println!("  Contract ID: {}", id_str);
+                        println!("  Nonce:       {} (0x{:016x})", n, n);
+                        println!("  Nonce bytes: {:?}", n.to_le_bytes());
+                        println!("  Time:        {:.2?}", elapsed);
+                        println!("  Attempts:    {}", total);
+                        println!("  Rate:        {:.1}M hashes/sec", rate / 1_000_000.0);
+                        return;
+                    }
+                }
+            }
+        }
+
+        nonce += 4;
+
+        if (nonce - nonce_start) & 0xFF_FFFC == 0 {
+            counter.fetch_add(0x100_0000, Ordering::Relaxed);
+            if thread_id == 0 {
+                let total = counter.load(Ordering::Relaxed);
+                if total > 0 {
+                    let elapsed = start.elapsed().as_secs_f64();
+                    let rate = total as f64 / elapsed / 1_000_000.0;
+                    eprint!("\r  {:.0}M attempts, {:.1}M/sec, {:.1}s elapsed    ",
+                        total as f64 / 1_000_000.0, rate, elapsed);
+                }
+            }
+        }
+    }
+    } // unsafe
+}
+
 fn main() {
     let args = Args::parse();
 
@@ -366,6 +532,12 @@ fn main() {
     println!("Current ID: {} (no nonce)", current_id_str);
     if use_midstate {
         println!("Fast path:  midstate-cached compression (params=32B)");
+        let simd_level = if cfg!(target_arch = "x86_64") {
+            if std::arch::is_x86_feature_detected!("avx2") { "AVX2 8-way" }
+            else if std::arch::is_x86_feature_detected!("ssse3") { "SSSE3 4-way" }
+            else { "scalar 1-way" }
+        } else { "scalar 1-way" };
+        println!("SIMD:       {}", simd_level);
     } else {
         println!("Fast path:  disabled (params != 32B, using blake3::hash)");
     }
@@ -407,6 +579,56 @@ fn main() {
             &our_hash, ref_hash.as_bytes(),
             "BUG: custom compression doesn't match blake3 crate"
         );
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::*;
+
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // Test with m1=0 (low nonces) AND m1!=0 (high nonces)
+                for base in [0u64, 0xDEAD_BEEF_0000_0000u64] {
+                    let m0 = unsafe { _mm256_setr_epi32(
+                        base as u32 as i32, (base+1) as u32 as i32,
+                        (base+2) as u32 as i32, (base+3) as u32 as i32,
+                        (base+4) as u32 as i32, (base+5) as u32 as i32,
+                        (base+6) as u32 as i32, (base+7) as u32 as i32,
+                    ) };
+                    let m1 = unsafe { _mm256_set1_epi32((base >> 32) as u32 as i32) };
+                    let cv_8 = unsafe { nway::compress8_avx2(&cv0, m0, m1, 8, b3::CHUNK_END | b3::ROOT) };
+                    for i in 0..8u64 {
+                        let hash = unsafe { nway::extract_hash_8(&cv_8, i as usize) };
+                        let n = base + i;
+                        let mut block1_words = [0u32; 16];
+                        block1_words[0] = n as u32;
+                        block1_words[1] = (n >> 32) as u32;
+                        let ref_cv = b3::compress(&cv0, &block1_words, 0, 8, b3::CHUNK_END | b3::ROOT);
+                        let ref_hash = b3::cv_to_bytes(&ref_cv);
+                        assert_eq!(hash, ref_hash, "BUG: AVX2 8-way lane {} (base=0x{:x}) doesn't match scalar", i, base);
+                    }
+                }
+            }
+
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                for base in [0u64, 0xDEAD_BEEF_0000_0000u64] {
+                    let m0 = unsafe { _mm_setr_epi32(
+                        base as u32 as i32, (base+1) as u32 as i32,
+                        (base+2) as u32 as i32, (base+3) as u32 as i32,
+                    ) };
+                    let m1 = unsafe { _mm_set1_epi32((base >> 32) as u32 as i32) };
+                    let cv_4 = unsafe { nway::compress4_ssse3(&cv0, m0, m1, 8, b3::CHUNK_END | b3::ROOT) };
+                    for i in 0..4u64 {
+                        let hash = unsafe { nway::extract_hash_4(&cv_4, i as usize) };
+                        let n = base + i;
+                        let mut block1_words = [0u32; 16];
+                        block1_words[0] = n as u32;
+                        block1_words[1] = (n >> 32) as u32;
+                        let ref_cv = b3::compress(&cv0, &block1_words, 0, 8, b3::CHUNK_END | b3::ROOT);
+                        let ref_hash = b3::cv_to_bytes(&ref_cv);
+                        assert_eq!(hash, ref_hash, "BUG: SSSE3 4-way lane {} (base=0x{:x}) doesn't match scalar", i, base);
+                    }
+                }
+            }
+        }
     }
 
     let found = AtomicBool::new(false);
@@ -441,7 +663,24 @@ fn main() {
                     let block0_words = b3::words_from_bytes(&block0);
                     let cv0 = b3::compress(&b3::IV, &block0_words, 0, 64, b3::CHUNK_START);
 
-                    // Pre-build block1 words (mostly zeros, only first 2 words change)
+                    // Try N-way SIMD dispatch
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if std::arch::is_x86_feature_detected!("avx2") {
+                            unsafe {
+                                search_avx2_midstate(&cv0, nonce_start, low, high, low_u64, high_u64, prefix, found, counter, winner, &start, thread_id);
+                            }
+                            return;
+                        }
+                        if std::arch::is_x86_feature_detected!("ssse3") {
+                            unsafe {
+                                search_ssse3_midstate(&cv0, nonce_start, low, high, low_u64, high_u64, prefix, found, counter, winner, &start, thread_id);
+                            }
+                            return;
+                        }
+                    }
+
+                    // Scalar 1-way fallback
                     let mut block1_words = [0u32; 16];
 
                     for nonce in nonce_start.. {
@@ -449,7 +688,6 @@ fn main() {
                             return;
                         }
 
-                        // Update only the two nonce words in block1
                         block1_words[0] = nonce as u32;
                         block1_words[1] = (nonce >> 32) as u32;
 
@@ -458,7 +696,6 @@ fn main() {
                             b3::CHUNK_END | b3::ROOT,
                         );
 
-                        // Fast u64 range check directly from CV words
                         let hp = b3::cv_to_u64_be(&hash_cv);
                         if hp >= low_u64 && hp <= high_u64 {
                             let hash_bytes = b3::cv_to_bytes(&hash_cv);
@@ -490,7 +727,6 @@ fn main() {
                             }
                         }
 
-                        // Periodic progress (every ~16M hashes per thread)
                         if nonce.wrapping_sub(nonce_start) & 0xFF_FFFF == 0 {
                             counter.fetch_add(0x100_0000, Ordering::Relaxed);
                             if thread_id == 0 {
